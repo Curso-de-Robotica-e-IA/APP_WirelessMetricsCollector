@@ -96,6 +96,17 @@ data class FimColeta(
     val monoNs: Long
 )
 
+// Estado do app no experimento JSERD (vai no campo app_state das respostas ao coordenador).
+// É separado da variável "tela", que só controla o que aparece na interface.
+enum class EstadoApp(val valor: String) {
+    IDLE("idle"),             // nenhuma rodada preparada
+    PREPARED("prepared"),     // parâmetros aplicados, pronto para coletar
+    COLLECTING("collecting"), // coleta rodando
+    SAVING("saving"),         // coleta parada, gravando o CSV
+    FINISHED("finished"),     // rodada encerrada e CSV salvo
+    ERROR("error")            // falha que impede a conclusão normal
+}
+
 class MainActivity : ComponentActivity() {
 
     companion object {
@@ -139,6 +150,9 @@ class MainActivity : ComponentActivity() {
     private val rosTopico = mutableStateOf("/tb1/ble")
     private val rosStatus = mutableStateOf("")
     private var ros: RosPublisher? = null
+
+    // Estado do app no experimento (lido também pela thread do rosbridge)
+    @Volatile private var estadoApp = EstadoApp.IDLE
 
     // Configuração da coleta
     private val intervaloTexto = mutableStateOf("0.25")   // o que está digitado na caixa, em segundos
@@ -250,11 +264,12 @@ class MainActivity : ComponentActivity() {
     // Número com ponto decimal (para o CSV e o ROS não dependerem do idioma do celular)
     private fun num(x: Double, casas: Int = 2) = String.format(Locale.US, "%.${casas}f", x)
 
-        // ================= ROS 2 =================
+    // ================= ROS 2 =================
 
     // Abre a conexão com o rosbridge (se a opção estiver marcada)
     private fun iniciarRos() {
         encerrarRos()
+        mudarEstado(EstadoApp.IDLE, "nova sessão de scan")
         if (!publicarRos.value) return
         ros = RosPublisher(
             rosUrl.value.trim(),
@@ -293,9 +308,16 @@ class MainActivity : ComponentActivity() {
 
     // ================= COMANDOS DO COORDENADOR (JSERD) =================
 
+    // Muda o estado do app no experimento e registra no log
+    private fun mudarEstado(novo: EstadoApp, motivo: String) {
+        if (estadoApp == novo) return
+        Log.d("RosCmd", "estado: ${estadoApp.valor} -> ${novo.valor} ($motivo)")
+        estadoApp = novo
+    }
+
     // Lê um texto do JSON; devolve null se o campo faltar ou for null
     private fun textoOuNull(json: JSONObject, campo: String): String? =
-    if (!json.has(campo) || json.isNull(campo)) null else json.optString(campo)
+        if (!json.has(campo) || json.isNull(campo)) null else json.optString(campo)
 
     // Recebe um comando do coordenador: lê os campos e responde "recebido".
     // Por enquanto não executa o comando (isso vem nos próximos cards).
@@ -333,7 +355,7 @@ class MainActivity : ComponentActivity() {
             .put("run_id", runId)
             .put("command_id", commandId)
             .put("phase", "recebido")
-            .put("app_state", "idle")                          // fixo até o card 3
+            .put("app_state", estadoApp.valor)                 // estado real do app
             .put("ble_connected", bleConectado)
             .put("epoch_ms", System.currentTimeMillis())
             .put("mono_ns", SystemClock.elapsedRealtimeNanos()) // mesmo relógio das leituras
@@ -746,6 +768,7 @@ class MainActivity : ComponentActivity() {
     private fun comecarTick() {
         inicioColetaMs = System.currentTimeMillis()
         coletando = true
+        mudarEstado(EstadoApp.COLLECTING, "coleta iniciada")
         proximoTick = SystemClock.uptimeMillis()
         handler.post(tick)
 
@@ -804,6 +827,7 @@ class MainActivity : ComponentActivity() {
         val agoraNs = SystemClock.elapsedRealtimeNanos()
 
         if (!pararColeta()) return null
+        mudarEstado(EstadoApp.SAVING, "coleta encerrada: $evento")
         recebendo = false
         enviarParar()   // só envia se a conexão ainda estiver de pé
 
@@ -843,14 +867,20 @@ class MainActivity : ComponentActivity() {
             "Vazão média: ${num(vazaoMedia, 1)} kbps\n" +
             "Término: $evento"
 
-        if (!salvarLog.value) return "$resumo\n\nLog não salvo (opção desmarcada)."
+        if (!salvarLog.value) {
+            // Uso manual sem CSV. Nas rodadas automatizadas o CSV será obrigatório (card 5).
+            mudarEstado(EstadoApp.FINISHED, "encerrada sem CSV (opção desmarcada)")
+            return "$resumo\n\nLog não salvo (opção desmarcada)."
+        }
 
         return try {
             val caminho = salvarCsv(fim)
             Log.d("Coleta", "CSV salvo em $caminho")
+            mudarEstado(EstadoApp.FINISHED, "CSV salvo")
             "$resumo\n\nArquivo salvo em:\n$caminho"
         } catch (e: Exception) {
             Log.e("Coleta", "erro ao salvar CSV", e)
+            mudarEstado(EstadoApp.ERROR, "falha ao salvar CSV")
             "$resumo\n\nErro ao salvar o arquivo: ${e.message}"
         }
     }
