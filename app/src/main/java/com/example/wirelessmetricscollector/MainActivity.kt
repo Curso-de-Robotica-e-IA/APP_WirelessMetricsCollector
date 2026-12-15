@@ -250,13 +250,17 @@ class MainActivity : ComponentActivity() {
     // Número com ponto decimal (para o CSV e o ROS não dependerem do idioma do celular)
     private fun num(x: Double, casas: Int = 2) = String.format(Locale.US, "%.${casas}f", x)
 
-    // ================= ROS 2 =================
+        // ================= ROS 2 =================
 
     // Abre a conexão com o rosbridge (se a opção estiver marcada)
     private fun iniciarRos() {
         encerrarRos()
         if (!publicarRos.value) return
-        ros = RosPublisher(rosUrl.value.trim(), rosTopico.value.trim()) { estado ->
+        ros = RosPublisher(
+            rosUrl.value.trim(),
+            rosTopico.value.trim(),
+            aoReceberComando = { dados -> tratarComandoRos(dados) }
+        ) { estado ->
             runOnUiThread { rosStatus.value = "ROS: $estado" }
         }
         ros?.conectar()
@@ -285,6 +289,57 @@ class MainActivity : ComponentActivity() {
             .put("mono_ns", monoNs)
         extras(dados)
         r.publicar(dados)
+    }
+
+    // ================= COMANDOS DO COORDENADOR (JSERD) =================
+
+    // Lê um texto do JSON; devolve null se o campo faltar ou for null
+    private fun textoOuNull(json: JSONObject, campo: String): String? =
+    if (!json.has(campo) || json.isNull(campo)) null else json.optString(campo)
+
+    // Recebe um comando do coordenador: lê os campos e responde "recebido".
+    // Por enquanto não executa o comando (isso vem nos próximos cards).
+    private fun tratarComandoRos(dados: String) {
+        // 1. Lê o JSON
+        val cmd = try {
+            JSONObject(dados)
+        } catch (e: Exception) {
+            Log.w("RosCmd", "comando com JSON inválido, descartado: $dados")
+            return
+        }
+
+        // 2. Sem run_id ou command_id não dá para responder: só registra e descarta
+        val runId = textoOuNull(cmd, "run_id")
+        val commandId = textoOuNull(cmd, "command_id")
+        if (runId.isNullOrEmpty() || commandId.isNullOrEmpty()) {
+            Log.w("RosCmd", "comando sem run_id/command_id, descartado: $dados")
+            return
+        }
+
+        // 3. Demais campos do comando
+        val schemaVersion = cmd.opt("schema_version")
+        val action = textoOuNull(cmd, "action")
+        val params = cmd.optJSONObject("params")
+
+        Log.d(
+            "RosCmd",
+            "comando lido: schema_version=$schemaVersion action=$action " +
+                "run_id=$runId command_id=$commandId params=$params"
+        )
+
+        // 4. Responde "recebido" na hora, com os mesmos IDs
+        val resposta = JSONObject()
+            .put("schema_version", 1)
+            .put("run_id", runId)
+            .put("command_id", commandId)
+            .put("phase", "recebido")
+            .put("app_state", "idle")                          // fixo até o card 3
+            .put("ble_connected", bleConectado)
+            .put("epoch_ms", System.currentTimeMillis())
+            .put("mono_ns", SystemClock.elapsedRealtimeNanos()) // mesmo relógio das leituras
+
+        val enviou = ros?.publicarResposta(resposta) ?: false
+        Log.d("RosCmd", "resposta recebido enviada: $enviou")
     }
 
     // ================= SCANNER (central) =================

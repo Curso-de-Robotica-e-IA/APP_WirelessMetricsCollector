@@ -12,9 +12,10 @@ import java.util.concurrent.TimeUnit
 // Envia mensagens para um tópico ROS 2 através do rosbridge (WebSocket)
 // e conversa com o coordenador JSERD (comandos e respostas).
 class RosPublisher(
-    private val url: String,                      // ex.: ws://localhost:9090
-    private val topico: String,                   // ex.: /tb1/ble
-    private val aoMudarEstado: (String) -> Unit   // avisa a tela sobre o estado da conexão
+    private val url: String,                                  // ex.: ws://localhost:9090
+    private val topico: String,                               // ex.: /tb1/ble
+    private val aoReceberComando: ((String) -> Unit)? = null, // chamado com o JSON de cada comando
+    private val aoMudarEstado: (String) -> Unit               // avisa a tela sobre o estado da conexão
 ) {
     // Tópicos do coordenador, derivados do tópico de leituras
     private val topicoComandos = "$topico/commands"   // coordenador -> app
@@ -71,11 +72,8 @@ class RosPublisher(
                     if (json.optString("op") == "publish" && json.optString("topic") == topicoComandos) {
                         val dados = json.getJSONObject("msg").getString("data")
                         Log.d("RosCmd", "comando recebido: $dados")
-
-                        // TEMPORÁRIO (teste do card 1): devolve o comando como eco.
-                        // No card 2 isto vira a resposta "recebido" do contrato.
-                        val enviou = publicarResposta(JSONObject().put("eco", dados))
-                        Log.d("RosCmd", "eco enviado em $topicoRespostas: $enviou")
+                        // Repassa o comando ao app (MainActivity)
+                        aoReceberComando?.invoke(dados)
                     }
                 } catch (e: Exception) {
                     Log.w("RosCmd", "mensagem inválida do rosbridge: $text", e)
