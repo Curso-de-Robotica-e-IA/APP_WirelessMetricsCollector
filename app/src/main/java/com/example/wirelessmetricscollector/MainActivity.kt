@@ -160,6 +160,10 @@ class MainActivity : ComponentActivity() {
     @Volatile private var leiturasSalvas = 0           // leituras gravadas no CSV
     @Volatile private var motivoFim: String? = null    // causa do término da coleta
 
+    // Rodada preparada pelo coordenador (definida no prepare)
+    @Volatile private var runIdAtivo: String? = null   // run_id da rodada preparada
+    @Volatile private var modoColeta = "transfer"      // rssi_phy ou transfer
+
     // Configuração da coleta
     private val intervaloTexto = mutableStateOf("0.25")   // o que está digitado na caixa, em segundos
     private val salvarLog = mutableStateOf(true)
@@ -277,6 +281,7 @@ class MainActivity : ComponentActivity() {
         encerrarRos()
         mudarEstado(EstadoApp.IDLE, "nova sessão de scan")
         zerarResultadoCsv()
+        runIdAtivo = null
         if (!publicarRos.value) return
         ros = RosPublisher(
             rosUrl.value.trim(),
@@ -366,6 +371,105 @@ class MainActivity : ComponentActivity() {
         Log.d("RosCmd", "get_state concluido enviado: $enviou result=$result")
     }
 
+    // Responde erro a um comando: code estável para o coordenador e message para diagnóstico
+    private fun responderErro(runId: String, commandId: String, code: String, message: String) {
+        val resposta = montarResposta(runId, commandId, "erro")
+            .put("error", JSONObject().put("code", code).put("message", message))
+        val enviou = ros?.publicarResposta(resposta) ?: false
+        Log.w("RosCmd", "erro enviado: $enviou code=$code message=$message")
+    }
+
+    // Lê um inteiro do JSON; devolve null se faltar ou não for número inteiro
+    private fun inteiroOuNull(json: JSONObject, campo: String): Int? =
+        when (val v = json.opt(campo)) {
+            is Int -> v
+            is Long -> if (v in Int.MIN_VALUE..Int.MAX_VALUE) v.toInt() else null
+            else -> null
+        }
+
+    // Executa o prepare: valida, aplica os parâmetros e deixa o app pronto para coletar.
+    // Roda na thread da tela, porque muda valores que a interface usa.
+    private fun executarPrepare(runId: String, commandId: String, params: JSONObject?) {
+        // 1. O app não pode estar no meio de uma coleta
+        if (estadoApp == EstadoApp.COLLECTING || estadoApp == EstadoApp.SAVING) {
+            responderErro(runId, commandId, "INVALID_STATE",
+                "prepare recebido com o app em ${estadoApp.valor}.")
+            return
+        }
+
+        // 2. Precisa haver conexão BLE com um advertiser
+        if (!bleConectado || caracControle == null) {
+            responderErro(runId, commandId, "BLE_DISCONNECTED",
+                "Nenhum advertiser conectado. Reconecte o BLE antes do prepare.")
+            return
+        }
+
+        // 3. params precisa ser um objeto com campos conhecidos
+        if (params == null) {
+            responderErro(runId, commandId, "INVALID_PARAMS", "params ausente ou não é um objeto.")
+            return
+        }
+        val permitidos = setOf("mode", "interval_ms", "payload_bytes")
+        val desconhecidos = params.keys().asSequence().filter { it !in permitidos }.toList()
+        if (desconhecidos.isNotEmpty()) {
+            responderErro(runId, commandId, "INVALID_PARAMS",
+                "Campo desconhecido em params: ${desconhecidos.joinToString(", ")}.")
+            return
+        }
+
+        // 4. mode
+        val mode = textoOuNull(params, "mode")
+        if (mode != "rssi_phy" && mode != "transfer") {
+            responderErro(runId, commandId, "INVALID_PARAMS",
+                "mode deve ser rssi_phy ou transfer (recebido: $mode).")
+            return
+        }
+        if (mode == "rssi_phy") {
+            // Coletar sem transferência entra no card 6; até lá o app não consegue cumprir este modo
+            responderErro(runId, commandId, "INVALID_PARAMS",
+                "mode rssi_phy ainda não é suportado por esta versão do app.")
+            return
+        }
+
+        // 5. interval_ms: inteiro, no mínimo 50 ms (mesmo limite da tela)
+        val intervalo = inteiroOuNull(params, "interval_ms")
+        if (intervalo == null || intervalo < 50) {
+            responderErro(runId, commandId, "INVALID_PARAMS",
+                "interval_ms deve ser um inteiro a partir de 50 (recebido: ${params.opt("interval_ms")}).")
+            return
+        }
+
+        // 6. payload_bytes: obrigatório em transfer, entre 5 e o máximo do MTU negociado
+        val payload = inteiroOuNull(params, "payload_bytes")
+        val maximo = pacoteMaximo(mtuAtual)
+        if (payload == null || payload < 5 || payload > maximo) {
+            responderErro(runId, commandId, "INVALID_PARAMS",
+                "payload_bytes deve ser um inteiro entre 5 e $maximo com MTU $mtuAtual " +
+                    "(recebido: ${params.opt("payload_bytes")}).")
+            return
+        }
+
+        // 7. Aplica os parâmetros (os mesmos campos que a tela usa)
+        modoColeta = mode
+        intervaloMs = intervalo.toLong()
+        intervaloTexto.value = (intervalo / 1000.0).toString()
+        tamanhoPacote.value = payload
+        salvarLog.value = true            // CSV obrigatório nas rodadas automatizadas
+        runIdAtivo = runId
+        zerarResultadoCsv()
+        mudarEstado(EstadoApp.PREPARED, "prepare do run $runId")
+
+        // 8. Responde concluido com os valores efetivamente aplicados
+        val efetivos = JSONObject()
+            .put("mode", modoColeta)
+            .put("interval_ms", intervaloMs.toInt())
+            .put("payload_bytes", tamanhoPacote.value)
+        val resposta = montarResposta(runId, commandId, "concluido")
+            .put("result", JSONObject().put("effective_params", efetivos))
+        val enviou = ros?.publicarResposta(resposta) ?: false
+        Log.d("RosCmd", "prepare concluido enviado: $enviou effective_params=$efetivos")
+    }
+
     // Recebe um comando do coordenador: lê os campos, responde "recebido"
     // e executa os comandos já implementados.
     private fun tratarComandoRos(dados: String) {
@@ -400,9 +504,17 @@ class MainActivity : ComponentActivity() {
         val enviou = ros?.publicarResposta(montarResposta(runId, commandId, "recebido")) ?: false
         Log.d("RosCmd", "resposta recebido enviada: $enviou")
 
-        // 5. Executa o comando (os demais entram nos próximos cards)
+        // 5. Só a versão 1 do contrato é aceita
+        if (schemaVersion !is Int || schemaVersion != 1) {
+            responderErro(runId, commandId, "UNSUPPORTED_SCHEMA_VERSION",
+                "schema_version $schemaVersion não suportada; esperado 1.")
+            return
+        }
+
+        // 6. Executa o comando (os demais entram nos próximos cards)
         when (action) {
             "get_state" -> responderGetState(runId, commandId)
+            "prepare" -> runOnUiThread { executarPrepare(runId, commandId, params) }
             else -> Log.d("RosCmd", "comando $action ainda não implementado")
         }
     }
