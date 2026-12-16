@@ -154,6 +154,12 @@ class MainActivity : ComponentActivity() {
     // Estado do app no experimento (lido também pela thread do rosbridge)
     @Volatile private var estadoApp = EstadoApp.IDLE
 
+    // Resultado do CSV da coleta atual (informado no get_state)
+    @Volatile private var csvStatus = "not_started"   // not_started, saving, saved ou failed
+    @Volatile private var csvUri: String? = null       // caminho do CSV salvo
+    @Volatile private var leiturasSalvas = 0           // leituras gravadas no CSV
+    @Volatile private var motivoFim: String? = null    // causa do término da coleta
+
     // Configuração da coleta
     private val intervaloTexto = mutableStateOf("0.25")   // o que está digitado na caixa, em segundos
     private val salvarLog = mutableStateOf(true)
@@ -270,6 +276,7 @@ class MainActivity : ComponentActivity() {
     private fun iniciarRos() {
         encerrarRos()
         mudarEstado(EstadoApp.IDLE, "nova sessão de scan")
+        zerarResultadoCsv()
         if (!publicarRos.value) return
         ros = RosPublisher(
             rosUrl.value.trim(),
@@ -315,12 +322,52 @@ class MainActivity : ComponentActivity() {
         estadoApp = novo
     }
 
+    // Volta o resultado do CSV ao estado inicial (nova sessão ou nova coleta)
+    private fun zerarResultadoCsv() {
+        csvStatus = "not_started"
+        csvUri = null
+        leiturasSalvas = 0
+        motivoFim = null
+    }
+
+    // Traduz o término interno da coleta para a causa do contrato (end_reason)
+    private fun causaContrato(evento: String): String = when (evento) {
+        "conexao_perdida" -> "ble_disconnected"
+        else -> "cancelled"   // encerrada pelo botão ou desconectada de propósito
+    }
+
     // Lê um texto do JSON; devolve null se o campo faltar ou for null
     private fun textoOuNull(json: JSONObject, campo: String): String? =
         if (!json.has(campo) || json.isNull(campo)) null else json.optString(campo)
 
-    // Recebe um comando do coordenador: lê os campos e responde "recebido".
-    // Por enquanto não executa o comando (isso vem nos próximos cards).
+    // Monta o "envelope" comum a todas as respostas ao coordenador
+    private fun montarResposta(runId: String, commandId: String, phase: String): JSONObject =
+        JSONObject()
+            .put("schema_version", 1)
+            .put("run_id", runId)
+            .put("command_id", commandId)
+            .put("phase", phase)
+            .put("app_state", estadoApp.valor)                 // estado real do app
+            .put("ble_connected", bleConectado)
+            .put("epoch_ms", System.currentTimeMillis())
+            .put("mono_ns", SystemClock.elapsedRealtimeNanos()) // mesmo relógio das leituras
+
+    // Executa o get_state: só consulta, não muda nada no app
+    private fun responderGetState(runId: String, commandId: String) {
+        val result = JSONObject().put("csv_status", csvStatus)
+        motivoFim?.let { result.put("end_reason", it) }       // só quando a coleta terminou
+        if (csvStatus == "saved") {
+            result.put("csv_uri", csvUri)
+            result.put("reading_count", leiturasSalvas)
+        }
+
+        val resposta = montarResposta(runId, commandId, "concluido").put("result", result)
+        val enviou = ros?.publicarResposta(resposta) ?: false
+        Log.d("RosCmd", "get_state concluido enviado: $enviou result=$result")
+    }
+
+    // Recebe um comando do coordenador: lê os campos, responde "recebido"
+    // e executa os comandos já implementados.
     private fun tratarComandoRos(dados: String) {
         // 1. Lê o JSON
         val cmd = try {
@@ -350,18 +397,14 @@ class MainActivity : ComponentActivity() {
         )
 
         // 4. Responde "recebido" na hora, com os mesmos IDs
-        val resposta = JSONObject()
-            .put("schema_version", 1)
-            .put("run_id", runId)
-            .put("command_id", commandId)
-            .put("phase", "recebido")
-            .put("app_state", estadoApp.valor)                 // estado real do app
-            .put("ble_connected", bleConectado)
-            .put("epoch_ms", System.currentTimeMillis())
-            .put("mono_ns", SystemClock.elapsedRealtimeNanos()) // mesmo relógio das leituras
-
-        val enviou = ros?.publicarResposta(resposta) ?: false
+        val enviou = ros?.publicarResposta(montarResposta(runId, commandId, "recebido")) ?: false
         Log.d("RosCmd", "resposta recebido enviada: $enviou")
+
+        // 5. Executa o comando (os demais entram nos próximos cards)
+        when (action) {
+            "get_state" -> responderGetState(runId, commandId)
+            else -> Log.d("RosCmd", "comando $action ainda não implementado")
+        }
     }
 
     // ================= SCANNER (central) =================
@@ -768,6 +811,7 @@ class MainActivity : ComponentActivity() {
     private fun comecarTick() {
         inicioColetaMs = System.currentTimeMillis()
         coletando = true
+        zerarResultadoCsv()   // nova coleta: o CSV ainda não começou a ser salvo
         mudarEstado(EstadoApp.COLLECTING, "coleta iniciada")
         proximoTick = SystemClock.uptimeMillis()
         handler.post(tick)
@@ -827,6 +871,8 @@ class MainActivity : ComponentActivity() {
         val agoraNs = SystemClock.elapsedRealtimeNanos()
 
         if (!pararColeta()) return null
+        motivoFim = causaContrato(evento)
+        csvStatus = "saving"
         mudarEstado(EstadoApp.SAVING, "coleta encerrada: $evento")
         recebendo = false
         enviarParar()   // só envia se a conexão ainda estiver de pé
@@ -869,6 +915,7 @@ class MainActivity : ComponentActivity() {
 
         if (!salvarLog.value) {
             // Uso manual sem CSV. Nas rodadas automatizadas o CSV será obrigatório (card 5).
+            csvStatus = "not_started"
             mudarEstado(EstadoApp.FINISHED, "encerrada sem CSV (opção desmarcada)")
             return "$resumo\n\nLog não salvo (opção desmarcada)."
         }
@@ -876,10 +923,14 @@ class MainActivity : ComponentActivity() {
         return try {
             val caminho = salvarCsv(fim)
             Log.d("Coleta", "CSV salvo em $caminho")
+            csvUri = caminho
+            leiturasSalvas = todasLeituras.size
+            csvStatus = "saved"
             mudarEstado(EstadoApp.FINISHED, "CSV salvo")
             "$resumo\n\nArquivo salvo em:\n$caminho"
         } catch (e: Exception) {
             Log.e("Coleta", "erro ao salvar CSV", e)
+            csvStatus = "failed"
             mudarEstado(EstadoApp.ERROR, "falha ao salvar CSV")
             "$resumo\n\nErro ao salvar o arquivo: ${e.message}"
         }
