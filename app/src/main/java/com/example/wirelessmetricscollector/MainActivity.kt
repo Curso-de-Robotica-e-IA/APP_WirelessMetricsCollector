@@ -282,6 +282,7 @@ class MainActivity : ComponentActivity() {
         mudarEstado(EstadoApp.IDLE, "nova sessão de scan")
         zerarResultadoCsv()
         runIdAtivo = null
+        modoColeta = "transfer"   // sem prepare, o uso manual continua como antes
         if (!publicarRos.value) return
         ros = RosPublisher(
             rosUrl.value.trim(),
@@ -424,12 +425,6 @@ class MainActivity : ComponentActivity() {
                 "mode deve ser rssi_phy ou transfer (recebido: $mode).")
             return
         }
-        if (mode == "rssi_phy") {
-            // Coletar sem transferência entra no card 6; até lá o app não consegue cumprir este modo
-            responderErro(runId, commandId, "INVALID_PARAMS",
-                "mode rssi_phy ainda não é suportado por esta versão do app.")
-            return
-        }
 
         // 5. interval_ms: inteiro, no mínimo 50 ms (mesmo limite da tela)
         val intervalo = inteiroOuNull(params, "interval_ms")
@@ -439,13 +434,20 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        // 6. payload_bytes: obrigatório em transfer, entre 5 e o máximo do MTU negociado
-        val payload = inteiroOuNull(params, "payload_bytes")
-        val maximo = pacoteMaximo(mtuAtual)
-        if (payload == null || payload < 5 || payload > maximo) {
+        // 6. payload_bytes: obrigatório em transfer; não se aplica a rssi_phy
+        var payload: Int? = null
+        if (mode == "transfer") {
+            payload = inteiroOuNull(params, "payload_bytes")
+            val maximo = pacoteMaximo(mtuAtual)
+            if (payload == null || payload < 5 || payload > maximo) {
+                responderErro(runId, commandId, "INVALID_PARAMS",
+                    "payload_bytes deve ser um inteiro entre 5 e $maximo com MTU $mtuAtual " +
+                        "(recebido: ${params.opt("payload_bytes")}).")
+                return
+            }
+        } else if (params.has("payload_bytes")) {
             responderErro(runId, commandId, "INVALID_PARAMS",
-                "payload_bytes deve ser um inteiro entre 5 e $maximo com MTU $mtuAtual " +
-                    "(recebido: ${params.opt("payload_bytes")}).")
+                "payload_bytes não se aplica ao mode rssi_phy.")
             return
         }
 
@@ -453,17 +455,17 @@ class MainActivity : ComponentActivity() {
         modoColeta = mode
         intervaloMs = intervalo.toLong()
         intervaloTexto.value = (intervalo / 1000.0).toString()
-        tamanhoPacote.value = payload
+        if (payload != null) tamanhoPacote.value = payload
         salvarLog.value = true            // CSV obrigatório nas rodadas automatizadas
         runIdAtivo = runId
         zerarResultadoCsv()
-        mudarEstado(EstadoApp.PREPARED, "prepare do run $runId")
+        mudarEstado(EstadoApp.PREPARED, "prepare do run $runId (mode=$mode)")
 
         // 8. Responde concluido com os valores efetivamente aplicados
         val efetivos = JSONObject()
             .put("mode", modoColeta)
             .put("interval_ms", intervaloMs.toInt())
-            .put("payload_bytes", tamanhoPacote.value)
+        if (modoColeta == "transfer") efetivos.put("payload_bytes", tamanhoPacote.value)
         val resposta = montarResposta(runId, commandId, "concluido")
             .put("result", JSONObject().put("effective_params", efetivos))
         val enviou = ros?.publicarResposta(resposta) ?: false
@@ -848,19 +850,22 @@ class MainActivity : ComponentActivity() {
                 }
                 totalLeituras.value = todasLeituras.size
 
-                // Publica a leitura no ROS
+                // Publica a leitura no ROS (métricas de transferência só no mode transfer)
                 enviarRos("leitura", leitura.epochMs, leitura.monoNs) {
                     it.put("hora", leitura.horaTexto)
+                        .put("mode", modoColeta)
                         .put("rssi_dbm", leitura.rssi)
                         .put("tx_phy", nomePhy(leitura.txPhy))
                         .put("rx_phy", nomePhy(leitura.rxPhy))
                         .put("mtu", leitura.mtu)
-                        .put("tamanho_pacote", leitura.tamanhoPacote)
-                        .put("bytes_janela", leitura.bytesJanela)
-                        .put("janela_ms", leitura.janelaMs)
-                        .put("vazao_kbps", leitura.vazaoKbps)
-                        .put("pacotes_total", leitura.pacotesTotal)
-                        .put("pacotes_faltando", leitura.pacotesFaltando)
+                    if (modoColeta == "transfer") {
+                        it.put("tamanho_pacote", leitura.tamanhoPacote)
+                            .put("bytes_janela", leitura.bytesJanela)
+                            .put("janela_ms", leitura.janelaMs)
+                            .put("vazao_kbps", leitura.vazaoKbps)
+                            .put("pacotes_total", leitura.pacotesTotal)
+                            .put("pacotes_faltando", leitura.pacotesFaltando)
+                    }
                 }
             }
         }
@@ -875,9 +880,11 @@ class MainActivity : ComponentActivity() {
 
     // ================= COLETA =================
 
-    // Botão "Iniciar coleta": valida, zera os contadores e pede ao advertiser para começar a enviar
+    // Botão "Iniciar coleta": valida, zera os contadores e começa a coleta.
+    // Em transfer, pede ao advertiser para começar a enviar; em rssi_phy, só mede o sinal.
     private fun iniciarColeta() {
         if (aguardandoInicio) return
+        val comTransferencia = modoColeta == "transfer"
 
         val segundos = intervaloTexto.value.replace(",", ".").toDoubleOrNull()
         if (segundos == null || segundos < 0.05) {
@@ -886,7 +893,7 @@ class MainActivity : ComponentActivity() {
             return
         }
         val maxPacote = pacoteMaximo(mtuAtual)
-        if (tamanhoPacote.value > maxPacote) {
+        if (comTransferencia && tamanhoPacote.value > maxPacote) {
             aviso.value = "Pacote grande demais" to
                 "Com MTU $mtuAtual, o pacote pode ter no máximo $maxPacote bytes."
             return
@@ -908,8 +915,15 @@ class MainActivity : ComponentActivity() {
         bytesUltimaJanela = 0
         nsUltimaJanela = SystemClock.elapsedRealtimeNanos()
         inicioRecebimentoNs = nsUltimaJanela
-        recebendo = true
 
+        // rssi_phy: não pede pacotes ao advertiser; as leituras começam direto
+        if (!comTransferencia) {
+            recebendo = false
+            comecarTick()
+            return
+        }
+
+        recebendo = true
         if (!enviarComando(CMD_INICIAR, tamanhoPacote.value)) {
             recebendo = false
             aviso.value = "Erro" to "Não foi possível pedir ao advertiser para começar o envio. Tente de novo."
@@ -919,7 +933,7 @@ class MainActivity : ComponentActivity() {
         status.value = "Iniciando envio..."
     }
 
-    // Advertiser confirmou: começa o relógio das leituras
+    // Começa o relógio das leituras (em transfer, depois que o advertiser confirmou o envio)
     private fun comecarTick() {
         inicioColetaMs = System.currentTimeMillis()
         coletando = true
@@ -930,14 +944,15 @@ class MainActivity : ComponentActivity() {
 
         Log.d(
             "Coleta",
-            "coleta iniciada: intervalo=${intervaloMs}ms mtu=$mtuAtual pacote=${tamanhoPacote.value}B " +
-                "salvarLog=${salvarLog.value}"
+            "coleta iniciada: mode=$modoColeta intervalo=${intervaloMs}ms mtu=$mtuAtual " +
+                "pacote=${tamanhoPacote.value}B salvarLog=${salvarLog.value}"
         )
         enviarRos("coleta_iniciada") {
-            it.put("intervalo_ms", intervaloMs)
+            it.put("mode", modoColeta)
+                .put("intervalo_ms", intervaloMs)
                 .put("mtu", mtuAtual)
-                .put("tamanho_pacote", tamanhoPacote.value)
                 .put("salvar_log", salvarLog.value)
+            if (modoColeta == "transfer") it.put("tamanho_pacote", tamanhoPacote.value)
         }
         status.value = "Coletando de $nomeSelecionado"
         tela.value = "coletando"
@@ -987,7 +1002,7 @@ class MainActivity : ComponentActivity() {
         csvStatus = "saving"
         mudarEstado(EstadoApp.SAVING, "coleta encerrada: $evento")
         recebendo = false
-        enviarParar()   // só envia se a conexão ainda estiver de pé
+        if (modoColeta == "transfer") enviarParar()   // só envia se a conexão ainda estiver de pé
 
         val (bytesTotal, pacotesTotal, faltandoTotal) = synchronized(trava) {
             Triple(bytesRecebidos, pacotesRecebidos, pacotesFaltando)
@@ -1004,25 +1019,33 @@ class MainActivity : ComponentActivity() {
         )
 
         // Publica o fim da coleta no ROS
+        val comTransferencia = modoColeta == "transfer"
         enviarRos("coleta_encerrada", fim.epochMs, fim.monoNs) {
             it.put("termino", fim.evento)
                 .put("codigo", fim.codigo ?: JSONObject.NULL)
                 .put("motivo", fim.motivo)
+                .put("mode", modoColeta)
                 .put("leituras", todasLeituras.size)
                 .put("puladas", puladas.value)
                 .put("mtu", mtuAtual)
-                .put("tamanho_pacote", tamanhoPacote.value)
-                .put("bytes_total", bytesTotal)
-                .put("pacotes_total", pacotesTotal)
-                .put("pacotes_faltando", faltandoTotal)
-                .put("vazao_media_kbps", vazaoMedia)
+            // Métricas de transferência só existem no mode transfer (nunca enviar zero no lugar)
+            if (comTransferencia) {
+                it.put("tamanho_pacote", tamanhoPacote.value)
+                    .put("bytes_total", bytesTotal)
+                    .put("pacotes_total", pacotesTotal)
+                    .put("pacotes_faltando", faltandoTotal)
+                    .put("vazao_media_kbps", vazaoMedia)
+            }
         }
 
         val resumo = "Leituras: ${todasLeituras.size}\nPuladas: ${puladas.value}\n" +
-            "MTU: $mtuAtual  |  Pacote: ${tamanhoPacote.value} B\n" +
-            "Pacotes recebidos: $pacotesTotal  |  Faltando: $faltandoTotal\n" +
-            "Bytes recebidos: $bytesTotal\n" +
-            "Vazão média: ${num(vazaoMedia, 1)} kbps\n" +
+            "Modo: $modoColeta  |  MTU: $mtuAtual\n" +
+            (if (comTransferencia)
+                "Pacote: ${tamanhoPacote.value} B\n" +
+                    "Pacotes recebidos: $pacotesTotal  |  Faltando: $faltandoTotal\n" +
+                    "Bytes recebidos: $bytesTotal\n" +
+                    "Vazão média: ${num(vazaoMedia, 1)} kbps\n"
+            else "Sem transferência de dados (rssi_phy)\n") +
             "Término: $evento"
 
         if (!salvarLog.value) {
@@ -1057,12 +1080,20 @@ class MainActivity : ComponentActivity() {
                 "bytes_janela,janela_ms,vazao_kbps,pacotes_total,pacotes_faltando,evento,codigo,motivo\n"
         )
 
-        // Uma linha por leitura
+        // Uma linha por leitura.
+        // Em rssi_phy, as colunas de transferência ficam vazias (sem transferência não é medição zero).
+        val comTransferencia = modoColeta == "transfer"
         for (l in todasLeituras) {
             sb.append("${l.horaTexto},${l.epochMs},${l.monoNs},${l.rssi},")
-            sb.append("${nomePhy(l.txPhy)},${nomePhy(l.rxPhy)},${l.mtu},${l.tamanhoPacote},")
-            sb.append("${l.bytesJanela},${num(l.janelaMs, 1)},${num(l.vazaoKbps)},")
-            sb.append("${l.pacotesTotal},${l.pacotesFaltando},leitura,,\n")
+            sb.append("${nomePhy(l.txPhy)},${nomePhy(l.rxPhy)},${l.mtu},")
+            if (comTransferencia) {
+                sb.append("${l.tamanhoPacote},")
+                sb.append("${l.bytesJanela},${num(l.janelaMs, 1)},${num(l.vazaoKbps)},")
+                sb.append("${l.pacotesTotal},${l.pacotesFaltando},")
+            } else {
+                sb.append(",,,,,,")
+            }
+            sb.append("leitura,,\n")
         }
 
         // Última linha: como a coleta terminou (colunas de medição vazias)
@@ -1078,7 +1109,8 @@ class MainActivity : ComponentActivity() {
     private fun nomeArquivoCsv(): String {
         val inicio = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.US).format(Date(inicioColetaMs))
         val nomeLimpo = nomeSelecionado.replace(Regex("[^A-Za-z0-9_-]"), "_")
-        return "coleta_${nomeLimpo}_p${tamanhoPacote.value}_$inicio.csv"
+        val sufixoModo = if (modoColeta == "transfer") "p${tamanhoPacote.value}" else "rssi"
+        return "coleta_${nomeLimpo}_${sufixoModo}_$inicio.csv"
     }
 
     // Salva o CSV e devolve o caminho onde ficou
@@ -1554,8 +1586,8 @@ class MainActivity : ComponentActivity() {
 
                         "coletando" -> {
                             Text(
-                                "Intervalo: $intervaloMs ms  |  MTU: ${mtuTela.value}  |  " +
-                                    "Pacote: ${tamanhoPacote.value} B  |  " +
+                                "Modo: $modoColeta  |  Intervalo: $intervaloMs ms  |  MTU: ${mtuTela.value}  |  " +
+                                    (if (modoColeta == "transfer") "Pacote: ${tamanhoPacote.value} B  |  " else "") +
                                     "Salvar log: ${if (salvarLog.value) "sim" else "não"}",
                                 textAlign = TextAlign.Center
                             )
@@ -1568,18 +1600,22 @@ class MainActivity : ComponentActivity() {
                                     "RSSI: ${ultima.rssi} dBm",
                                     style = MaterialTheme.typography.headlineMedium
                                 )
-                                Text(
-                                    "Vazão: ${num(ultima.vazaoKbps, 1)} kbps",
-                                    style = MaterialTheme.typography.headlineMedium
-                                )
+                                if (modoColeta == "transfer") {
+                                    Text(
+                                        "Vazão: ${num(ultima.vazaoKbps, 1)} kbps",
+                                        style = MaterialTheme.typography.headlineMedium
+                                    )
+                                }
                                 Text(
                                     "PHY: TX ${nomePhy(ultima.txPhy)}  /  RX ${nomePhy(ultima.rxPhy)}",
                                     style = MaterialTheme.typography.titleMedium
                                 )
-                                Text(
-                                    "Pacotes: ${ultima.pacotesTotal}  |  Faltando: ${ultima.pacotesFaltando}",
-                                    textAlign = TextAlign.Center
-                                )
+                                if (modoColeta == "transfer") {
+                                    Text(
+                                        "Pacotes: ${ultima.pacotesTotal}  |  Faltando: ${ultima.pacotesFaltando}",
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
                             }
 
                             Text("Leituras: ${totalLeituras.value}   |   Puladas: ${puladas.value}")
@@ -1595,7 +1631,8 @@ class MainActivity : ComponentActivity() {
 
                             // Lista das últimas leituras, com rolagem própria
                             Text(
-                                "hora    RSSI    PHY    MTU    vazão",
+                                "hora    RSSI    PHY    MTU" +
+                                    (if (modoColeta == "transfer") "    vazão" else ""),
                                 style = MaterialTheme.typography.labelSmall
                             )
                             Column(
@@ -1607,8 +1644,8 @@ class MainActivity : ComponentActivity() {
                                 ultimasLeituras.forEach { l ->
                                     Text(
                                         "${l.horaTexto}    ${l.rssi} dBm    " +
-                                            "${nomePhy(l.txPhy)}/${nomePhy(l.rxPhy)}    " +
-                                            "${l.mtu}    ${num(l.vazaoKbps, 1)} kbps",
+                                            "${nomePhy(l.txPhy)}/${nomePhy(l.rxPhy)}    ${l.mtu}" +
+                                            (if (modoColeta == "transfer") "    ${num(l.vazaoKbps, 1)} kbps" else ""),
                                         style = MaterialTheme.typography.bodySmall
                                     )
                                 }
