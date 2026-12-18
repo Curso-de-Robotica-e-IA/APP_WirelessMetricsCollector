@@ -164,6 +164,10 @@ class MainActivity : ComponentActivity() {
     @Volatile private var runIdAtivo: String? = null   // run_id da rodada preparada
     @Volatile private var modoColeta = "transfer"      // rssi_phy ou transfer
 
+    // Comando start esperando a coleta ficar ativa: par (run_id, command_id).
+    // Em transfer, a coleta só fica ativa quando o advertiser confirma o envio.
+    private var startPendente: Pair<String, String>? = null
+
     // Configuração da coleta
     private val intervaloTexto = mutableStateOf("0.25")   // o que está digitado na caixa, em segundos
     private val salvarLog = mutableStateOf(true)
@@ -472,6 +476,57 @@ class MainActivity : ComponentActivity() {
         Log.d("RosCmd", "prepare concluido enviado: $enviou effective_params=$efetivos")
     }
 
+    // Executa o start: confere a rodada preparada e inicia a coleta.
+    // A resposta concluido só sai quando a coleta fica ativa (em comecarTick).
+    // Roda na thread da tela, porque usa a mesma lógica do botão "Iniciar coleta".
+    private fun executarStart(runId: String, commandId: String, params: JSONObject?) {
+        // 1. start não tem parâmetros
+        if (params == null || params.length() > 0) {
+            responderErro(runId, commandId, "INVALID_PARAMS", "start não aceita parâmetros; use params: {}.")
+            return
+        }
+
+        // 2. Só depois de um prepare concluído, para o mesmo run_id
+        if (estadoApp != EstadoApp.PREPARED || runIdAtivo != runId) {
+            responderErro(runId, commandId, "INVALID_STATE",
+                "start exige prepare concluído para o mesmo run_id " +
+                    "(estado: ${estadoApp.valor}, run preparado: ${runIdAtivo ?: "nenhum"}).")
+            return
+        }
+
+        // 3. Um start de cada vez
+        if (startPendente != null || aguardandoInicio) {
+            responderErro(runId, commandId, "INVALID_STATE", "Já existe um start em andamento.")
+            return
+        }
+
+        // 4. Precisa haver conexão BLE com o advertiser
+        if (!bleConectado || caracControle == null) {
+            responderErro(runId, commandId, "BLE_DISCONNECTED",
+                "Nenhum advertiser conectado. Reconecte o BLE e prepare de novo.")
+            return
+        }
+
+        // 5. Inicia a coleta (a mesma do botão). Se falhar logo, responde erro.
+        startPendente = runId to commandId
+        if (!iniciarColeta()) {
+            startPendente = null
+            responderErro(runId, commandId, "INTERNAL_ERROR", "Não foi possível iniciar a coleta.")
+        }
+    }
+
+    // Responde concluido ao start pendente, com os instantes em que a coleta ficou ativa
+    private fun concluirStartPendente(inicioEpochMs: Long, inicioMonoNs: Long) {
+        val (runId, commandId) = startPendente ?: return
+        startPendente = null
+        val result = JSONObject()
+            .put("collection_started_epoch_ms", inicioEpochMs)
+            .put("collection_started_mono_ns", inicioMonoNs)
+        val resposta = montarResposta(runId, commandId, "concluido").put("result", result)
+        val enviou = ros?.publicarResposta(resposta) ?: false
+        Log.d("RosCmd", "start concluido enviado: $enviou result=$result")
+    }
+
     // Recebe um comando do coordenador: lê os campos, responde "recebido"
     // e executa os comandos já implementados.
     private fun tratarComandoRos(dados: String) {
@@ -517,6 +572,7 @@ class MainActivity : ComponentActivity() {
         when (action) {
             "get_state" -> responderGetState(runId, commandId)
             "prepare" -> runOnUiThread { executarPrepare(runId, commandId, params) }
+            "start" -> runOnUiThread { executarStart(runId, commandId, params) }
             else -> Log.d("RosCmd", "comando $action ainda não implementado")
         }
     }
@@ -650,6 +706,7 @@ class MainActivity : ComponentActivity() {
                     // ---- Desconectou ou falhou ----
                     bleConectado = false
                     aguardandoInicio = false
+                    startPendente = null   // a conexão com o ROS será fechada logo abaixo
                     val eventoColeta = if (desconexaoManual) "desconectado_manual" else "conexao_perdida"
                     val infoColeta = encerrarColeta(eventoColeta, st)   // null se não havia coleta rodando
                     recebendo = false
@@ -769,6 +826,12 @@ class MainActivity : ComponentActivity() {
                     recebendo = false
                     status.value = "Conectado a $nomeSelecionado"
                     aviso.value = "Erro" to "O advertiser não confirmou o início do envio (código $st)."
+                    // Se o início veio de um start remoto, avisa o coordenador
+                    startPendente?.let { (runId, commandId) ->
+                        startPendente = null
+                        responderErro(runId, commandId, "INTERNAL_ERROR",
+                            "O advertiser não confirmou o início do envio (código $st).")
+                    }
                 }
             }
         }
@@ -880,25 +943,26 @@ class MainActivity : ComponentActivity() {
 
     // ================= COLETA =================
 
-    // Botão "Iniciar coleta": valida, zera os contadores e começa a coleta.
+    // Inicia a coleta (botão "Iniciar coleta" ou comando start): valida, zera os contadores e começa.
     // Em transfer, pede ao advertiser para começar a enviar; em rssi_phy, só mede o sinal.
-    private fun iniciarColeta() {
-        if (aguardandoInicio) return
+    // Devolve true se a coleta começou (ou está esperando a confirmação do advertiser).
+    private fun iniciarColeta(): Boolean {
+        if (aguardandoInicio) return false
         val comTransferencia = modoColeta == "transfer"
 
         val segundos = intervaloTexto.value.replace(",", ".").toDoubleOrNull()
         if (segundos == null || segundos < 0.05) {
             aviso.value = "Intervalo inválido" to
                 "Digite um número em segundos, a partir de 0.05 (exemplo: 0.25)."
-            return
+            return false
         }
         val maxPacote = pacoteMaximo(mtuAtual)
         if (comTransferencia && tamanhoPacote.value > maxPacote) {
             aviso.value = "Pacote grande demais" to
                 "Com MTU $mtuAtual, o pacote pode ter no máximo $maxPacote bytes."
-            return
+            return false
         }
-        intervaloMs = (segundos * 1000).toLong()
+        intervaloMs = Math.round(segundos * 1000)   // arredonda (ex.: 0.57 s -> 570 ms, sem virar 569)
 
         // Zera tudo da coleta anterior
         todasLeituras.clear()
@@ -920,34 +984,42 @@ class MainActivity : ComponentActivity() {
         if (!comTransferencia) {
             recebendo = false
             comecarTick()
-            return
+            return true
         }
 
         recebendo = true
         if (!enviarComando(CMD_INICIAR, tamanhoPacote.value)) {
             recebendo = false
             aviso.value = "Erro" to "Não foi possível pedir ao advertiser para começar o envio. Tente de novo."
-            return
+            return false
         }
         aguardandoInicio = true
         status.value = "Iniciando envio..."
+        return true
     }
 
     // Começa o relógio das leituras (em transfer, depois que o advertiser confirmou o envio)
     private fun comecarTick() {
-        inicioColetaMs = System.currentTimeMillis()
+        // Instantes em que a coleta fica ativa (mesmo relógio mono_ns das leituras)
+        val inicioEpochMs = System.currentTimeMillis()
+        val inicioMonoNs = SystemClock.elapsedRealtimeNanos()
+
+        inicioColetaMs = inicioEpochMs
         coletando = true
         zerarResultadoCsv()   // nova coleta: o CSV ainda não começou a ser salvo
         mudarEstado(EstadoApp.COLLECTING, "coleta iniciada")
         proximoTick = SystemClock.uptimeMillis()
         handler.post(tick)
 
+        // Se a coleta veio de um start remoto, responde concluido agora que ela está ativa
+        concluirStartPendente(inicioEpochMs, inicioMonoNs)
+
         Log.d(
             "Coleta",
             "coleta iniciada: mode=$modoColeta intervalo=${intervaloMs}ms mtu=$mtuAtual " +
                 "pacote=${tamanhoPacote.value}B salvarLog=${salvarLog.value}"
         )
-        enviarRos("coleta_iniciada") {
+        enviarRos("coleta_iniciada", inicioEpochMs, inicioMonoNs) {
             it.put("mode", modoColeta)
                 .put("intervalo_ms", intervaloMs)
                 .put("mtu", mtuAtual)
