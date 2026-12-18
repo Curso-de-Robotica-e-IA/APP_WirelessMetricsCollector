@@ -167,6 +167,8 @@ class MainActivity : ComponentActivity() {
     // Comando start esperando a coleta ficar ativa: par (run_id, command_id).
     // Em transfer, a coleta só fica ativa quando o advertiser confirma o envio.
     private var startPendente: Pair<String, String>? = null
+    // Contador das mensagens da rodada em /tb1/ble (volta a zero a cada prepare)
+    private var eventSeq = 0
 
     // Configuração da coleta
     private val intervaloTexto = mutableStateOf("0.25")   // o que está digitado na caixa, em segundos
@@ -286,6 +288,7 @@ class MainActivity : ComponentActivity() {
         mudarEstado(EstadoApp.IDLE, "nova sessão de scan")
         zerarResultadoCsv()
         runIdAtivo = null
+        eventSeq = 0
         modoColeta = "transfer"   // sem prepare, o uso manual continua como antes
         if (!publicarRos.value) return
         ros = RosPublisher(
@@ -306,6 +309,8 @@ class MainActivity : ComponentActivity() {
     }
 
     // Publica um evento no tópico ROS (não faz nada se o ROS estiver desligado)
+    // Publica um evento no tópico ROS (não faz nada se o ROS estiver desligado).
+    // Dentro de uma rodada do coordenador, a mensagem leva schema_version, run_id e event_seq.
     private fun enviarRos(
         evento: String,
         epochMs: Long = System.currentTimeMillis(),
@@ -314,7 +319,17 @@ class MainActivity : ComponentActivity() {
     ) {
         val r = ros ?: return
         val dados = JSONObject()
-            .put("evento", evento)
+
+        // Identificação da rodada (contrato v1). Sem prepare, a mensagem sai sem esses campos.
+        val runId = runIdAtivo
+        if (runId != null) {
+            eventSeq++
+            dados.put("schema_version", 1)
+                .put("run_id", runId)
+                .put("event_seq", eventSeq)
+        }
+
+        dados.put("evento", evento)
             .put("advertiser", nomeSelecionado)
             .put("status_ble", if (bleConectado) "conectado" else "desconectado")
             .put("epoch_ms", epochMs)
@@ -462,6 +477,7 @@ class MainActivity : ComponentActivity() {
         if (payload != null) tamanhoPacote.value = payload
         salvarLog.value = true            // CSV obrigatório nas rodadas automatizadas
         runIdAtivo = runId
+        eventSeq = 0                      // nova rodada: a sequência recomeça
         zerarResultadoCsv()
         mudarEstado(EstadoApp.PREPARED, "prepare do run $runId (mode=$mode)")
 
